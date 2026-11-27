@@ -90,6 +90,7 @@ def query():
     <a href="/" class="btn btn-primary">← 返回</a>'''
     return BASE_HTML.replace("{content}", content)
 
+@app.route('/register', methods=['GET', 'POST'])
 def register():
     if request.method == 'POST':
         phone = request.form.get('phone', '')
