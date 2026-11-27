@@ -1,6 +1,6 @@
 """快递取件通知系统 —— 贯穿全学期的 Flask + Redis Web 应用"""
 from flask import Flask, request, render_template_string
-import redis, hashlib, random, time, os
+import redis, hashlib, random, time, os, html
 
 app = Flask(__name__)
 r = redis.Redis(host=os.environ.get('REDIS_HOST', 'localhost'),
@@ -46,11 +46,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f0f2f5;
 <div><a href="/">🔍 查询包裹</a><a href="/register">📝 登记包裹</a><a href="/dashboard">📊 管理面板</a></div></div>
 <div class="container">{content}</div></body></html>'''
 
+
 def gen_code():
     floor = random.randint(1, 5)
     area = random.choice(['A', 'B', 'C', 'D', 'E'])
     suffix = hashlib.md5(str(random.random()).encode()).hexdigest()[:4].upper()
     return f'{floor}{area}-{suffix}'
+
 
 @app.route('/')
 def index():
@@ -60,48 +62,85 @@ def index():
     <button class="btn btn-primary" type="submit">查询</button></form></div>'''
     return BASE_HTML.replace("{content}", content)
 
+
 @app.route('/query')
 def query():
     phone = request.args.get('phone', '').strip()
     if len(phone) != 4 or not phone.isdigit():
-        return BASE_HTML.format(content='<div class="card"><p class="empty">请输入4位手机号</p></div>')
-    all_keys = r.keys('phone:*')
-    matched = [k.split(':')[1] for k in all_keys if k.split(':')[1].endswith(phone)]
-    if not matched:
+        return BASE_HTML.replace("{content}", '<div class="card"><p class="empty">请输入4位手机号</p></div>')
+
+    # 使用 scan_iter 避免 keys 阻塞，并安全提取手机号
+    matched_phones = set()
+    for k in r.scan_iter('phone:*'):
+        if ':' in k:
+            phone_part = k.split(':', 1)[1]
+            if phone_part.endswith(phone):
+                matched_phones.add(phone_part)
+
+    if not matched_phones:
         content = f'<div class="card"><p class="empty">未找到尾号 {phone} 的包裹</p><a href="/" class="btn btn-primary">返回</a></div>'
-        return  BASE_HTML.replace("{content}", content)
-    full_phone = matched[0]
-    codes = r.smembers(f'phone:{full_phone}')
-    pkgs = [r.hgetall(f'pkg:{c}') | {'code': c} for c in codes]
+        return BASE_HTML.replace("{content}", content)
+
+    # 合并所有匹配手机号的包裹
+    codes = set()
+    for fp in matched_phones:
+        codes.update(r.smembers(f'phone:{fp}'))
+
+    pkgs = []
+    for c in codes:
+        p = r.hgetall(f'pkg:{c}')
+        if p:  # 过滤不存在的包裹
+            p['code'] = c
+            pkgs.append(p)
+
     pkgs.sort(key=lambda p: p.get('created_at', ''), reverse=True)
+
     rows = ''
     for p in pkgs:
         status_cls = 'status-pending' if p.get('status') == 'pending' else 'status-picked'
         status_text = '⏳ 待取件' if p.get('status') == 'pending' else '✅ 已取件'
         pickup_btn = ''
         if p.get('status') == 'pending':
-            pickup_btn = f'<a href="/pickup/{p["code"]}?phone={phone}" class="btn btn-success btn-sm">确认取件</a>'
+            code_esc = html.escape(p["code"])
+            pickup_btn = f'<a href="/pickup/{code_esc}?phone={phone}" class="btn btn-success btn-sm">确认取件</a>'
+        code_esc = html.escape(p["code"])
+        carrier_esc = html.escape(p.get("carrier", ""))
+        shelf_esc = html.escape(p.get("shelf", ""))
+        created_at_esc = html.escape(p.get("created_at", ""))
         rows += f'''<div class="pkg-card"><div class="pkg-info">
-        <div class="code">📦 {p["code"]}</div>
-        <div class="meta">{p.get("carrier","")} · {p.get("shelf","")} · {p.get("created_at","")}</div></div>
+        <div class="code">📦 {code_esc}</div>
+        <div class="meta">{carrier_esc} · {shelf_esc} · {created_at_esc}</div></div>
         <div style="display:flex;align-items:center;gap:10px">
         <span class="pkg-status {status_cls}">{status_text}</span>{pickup_btn}</div></div>'''
+
     content = f'''<div class="card"><h3>📋 尾号 {phone} 的包裹 ({len(pkgs)}件)</h3>{rows}</div>
     <a href="/" class="btn btn-primary">← 返回</a>'''
     return BASE_HTML.replace("{content}", content)
 
+
 @app.route('/register', methods=['GET', 'POST'])
 def register():
-    content = '''<form method="post">
-        <input name="code" placeholder="取件码">
-        <input name="phone" placeholder="手机号">
-        <button type="submit">登记</button>
-    </form>'''
     if request.method == 'POST':
-        phone = request.form.get('phone', '')
-        carrier = request.form.get('carrier', '')
-        shelf = request.form.get('shelf', '')
+        phone = request.form.get('phone', '').strip()
+        carrier = request.form.get('carrier', '').strip()
+        shelf = request.form.get('shelf', '').strip()
+
+        # 基础校验
+        if not phone or not phone.isdigit() or len(phone) != 11:
+            content = '<div class="card"><p class="empty">请输入11位数字手机号</p><a href="/register" class="btn btn-primary">返回</a></div>'
+            return BASE_HTML.replace("{content}", content)
+        if not carrier:
+            content = '<div class="card"><p class="empty">请选择快递公司</p><a href="/register" class="btn btn-primary">返回</a></div>'
+            return BASE_HTML.replace("{content}", content)
+        if not shelf:
+            content = '<div class="card"><p class="empty">请输入货架位置</p><a href="/register" class="btn btn-primary">返回</a></div>'
+            return BASE_HTML.replace("{content}", content)
+
+        # 防止取件码碰撞
         code = gen_code()
+        while r.exists(f'pkg:{code}'):
+            code = gen_code()
+
         r.hset(f'pkg:{code}', mapping={
             'phone': phone, 'carrier': carrier, 'shelf': shelf,
             'status': 'pending',
@@ -109,16 +148,22 @@ def register():
         })
         r.sadd(f'phone:{phone}', code)
         r.zadd('packages:pending', {code: time.time()})
+
+        code_esc = html.escape(code)
+        carrier_esc = html.escape(carrier)
+        shelf_esc = html.escape(shelf)
+        phone_tail = html.escape(phone[-4:])
         content = f'''<div class="card" style="text-align:center"><h3>✅ 包裹登记成功</h3>
-        <div class="code" style="font-size:32px;margin:16px 0">{code}</div>
-        <p style="color:#888">快递公司: {carrier} · 货架: {shelf} · 手机尾号: {phone[-4:]}</p>
+        <div class="code" style="font-size:32px;margin:16px 0">{code_esc}</div>
+        <p style="color:#888">快递公司: {carrier_esc} · 货架: {shelf_esc} · 手机尾号: {phone_tail}</p>
         <a href="/register" class="btn btn-primary" style="margin-top:12px">继续登记</a>
         <a href="/dashboard" class="btn btn-primary" style="margin-top:12px">查看面板</a></div>'''
         return BASE_HTML.replace("{content}", content)
+
     form = '''<div class="card"><h3>📝 登记新包裹</h3>
     <form method="POST">
     <div class="form-group"><label>收件人手机号</label>
-    <input type="text" name="phone" placeholder="如 13888888829" required></div>
+    <input type="text" name="phone" placeholder="如 13888888829" pattern="[0-9]{11}" required></div>
     <div class="form-group"><label>快递公司</label>
     <select name="carrier"><option>中通快递</option><option>圆通速递</option>
     <option>顺丰速运</option><option>申通快递</option><option>韵达快递</option>
@@ -126,48 +171,85 @@ def register():
     <div class="form-group"><label>货架位置</label>
     <input type="text" name="shelf" placeholder="如 C区-3层" required></div>
     <button class="btn btn-primary" type="submit">确认登记</button></form></div>'''
-    return BASE_HTML.replace("{content}", content)
+    return BASE_HTML.replace("{content}", form)
+
 
 @app.route('/pickup/<code>')
 def pickup(code):
     pkg = r.hgetall(f'pkg:{code}')
     if not pkg:
-        return BASE_HTML.format(content='<div class="card"><p class="empty">包裹不存在</p></div>')
-    r.hset(f'pkg:{code}', 'status', 'picked')
-    r.hset(f'pkg:{code}', 'picked_at', time.strftime('%Y-%m-%d %H:%M'))
+        return BASE_HTML.replace("{content}", '<div class="card"><p class="empty">包裹不存在</p></div>')
+
+    # 若提供 phone 参数，则校验后四位
+    phone_arg = request.args.get('phone', '').strip()
+    if phone_arg:
+        if len(phone_arg) != 4 or not phone_arg.isdigit() or not pkg.get('phone', '').endswith(phone_arg):
+            content = '<div class="card"><p class="empty">无权取件或手机号不匹配</p><a href="/" class="btn btn-primary">返回</a></div>'
+            return BASE_HTML.replace("{content}", content), 403
+
+    # 已取件则不再重复操作
+    if pkg.get('status') == 'picked':
+        code_esc = html.escape(code)
+        picked_at_esc = html.escape(pkg.get('picked_at', '未知时间'))
+        content = f'''<div class="card" style="text-align:center"><h3>✅ 包裹已取件</h3>
+        <p style="margin:12px 0">包裹 {code_esc} 已于 {picked_at_esc} 取件</p>
+        <a href="/dashboard" class="btn btn-primary" style="margin-top:12px">查看面板</a></div>'''
+        return BASE_HTML.replace("{content}", content)
+
+    r.hset(f'pkg:{code}', mapping={
+        'status': 'picked',
+        'picked_at': time.strftime('%Y-%m-%d %H:%M')
+    })
     r.zrem('packages:pending', code)
     r.zadd('packages:picked', {code: time.time()})
+
+    code_esc = html.escape(code)
+    carrier_esc = html.escape(pkg.get("carrier", ""))
+    shelf_esc = html.escape(pkg.get("shelf", ""))
     content = f'''<div class="card" style="text-align:center"><h3>✅ 取件成功</h3>
-    <p style="margin:12px 0">包裹 {code} 已标记为已取件</p>
-    <p style="color:#888">{pkg.get("carrier")} · {pkg.get("shelf")}</p>
+    <p style="margin:12px 0">包裹 {code_esc} 已标记为已取件</p>
+    <p style="color:#888">{carrier_esc} · {shelf_esc}</p>
     <a href="/dashboard" class="btn btn-primary" style="margin-top:12px">查看面板</a></div>'''
     return BASE_HTML.replace("{content}", content)
-  
+
+
 @app.route('/dashboard')
 def dashboard():
     pending_count = r.zcard('packages:pending')
-    picked_today = sum(1 for c in r.zrange('packages:picked', 0, -1))
-    total_count = len(r.keys('pkg:*'))
+    picked_count = r.zcard('packages:picked')
+    total_count = len(list(r.scan_iter('pkg:*')))
+
     pending = r.zrange('packages:pending', 0, -1, withscores=True)
     rows = ''
     for code, ts in pending:
         p = r.hgetall(f'pkg:{code}')
         if p:
+            code_esc = html.escape(code)
+            carrier_esc = html.escape(p.get("carrier", ""))
+            shelf_esc = html.escape(p.get("shelf", ""))
+            phone_tail = html.escape(p.get("phone", "")[-4:])
+            created_at_esc = html.escape(p.get("created_at", ""))
             rows += f'''<div class="pkg-card"><div class="pkg-info">
-            <div class="code">📦 {code}</div>
-            <div class="meta">{p.get("carrier","")} · {p.get("shelf","")} · 尾号{p.get("phone","")[-4:]} · {p.get("created_at","")}</div></div>
-            <a href="/pickup/{code}" class="btn btn-success btn-sm">确认取件</a></div>'''
+            <div class="code">📦 {code_esc}</div>
+            <div class="meta">{carrier_esc} · {shelf_esc} · 尾号{phone_tail} · {created_at_esc}</div></div>
+            <a href="/pickup/{code_esc}" class="btn btn-success btn-sm">确认取件</a></div>'''
+
     content = f'''<div class="stats"><div class="stat-card"><div class="num">{pending_count}</div><div class="label">待取件</div></div>
-    <div class="stat-card"><div class="num">{picked_today}</div><div class="label">已取件</div></div>
+    <div class="stat-card"><div class="num">{picked_count}</div><div class="label">已取件</div></div>
     <div class="stat-card"><div class="num">{total_count}</div><div class="label">总包裹数</div></div></div>
     <div class="card"><h3>📦 待取件包裹列表</h3>{rows or '<p class="empty">暂无待取包裹</p>'}</div>
     <a href="/register" class="btn btn-primary">登记新包裹</a>'''
     return BASE_HTML.replace("{content}", content)
 
+
 @app.route('/health')
 def health():
-    r.ping()
-    return "OK", 200
+    try:
+        r.ping()
+        return "OK", 200
+    except Exception:
+        return "Redis unavailable", 503
+
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000)
