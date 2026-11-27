@@ -92,6 +92,11 @@ def query():
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
+    content = '''<form method="post">
+        <input name="code" placeholder="取件码">
+        <input name="phone" placeholder="手机号">
+        <button type="submit">登记</button>
+    </form>'''
     if request.method == 'POST':
         phone = request.form.get('phone', '')
         carrier = request.form.get('carrier', '')
